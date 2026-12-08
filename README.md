@@ -39,8 +39,8 @@ npx codebaton init      # 生成三件套（检测到已有文件不覆盖）
 npx codebaton handoff   # 用 git 事实（分支/未提交改动/最近提交/diff）自动起草交接草稿
 npx codebaton brief     # 开工口令：一句话让任意工具接手（自动复制到剪贴板）
 npx codebaton dig       # 考古口令：上一工具猝死没写交接时，先定位半成品再动手
-npx codebaton check     # 健康检查：三件套齐全性/占位符/git 基线/文档是否落后提交
-npx codebaton hook install  # 安装 ZCode Stop 钩子：每轮对话结束自动快照进度进 HANDOFF.md
+npx codebaton check     # 健康检查：三件套齐全性/占位符/git 基线/文档是否落后提交（支持 --strict）
+npx codebaton hook install [--target zcode|claude]  # 安装 Stop 钩子：每轮对话结束自动快照进度进 HANDOFF.md
 npx codebaton board     # 终端渲染 TASKS.md 看板
 ```
 
@@ -50,7 +50,7 @@ npx codebaton board     # 终端渲染 TASKS.md 看板
 
 git 收集事实，agent 补充"为什么"——交接稿既有硬数据又有决策上下文。
 
-**怕猝死丢进度？** ZCode 用户一条命令开启自动快照：`npx codebaton hook install`——每轮对话结束，钩子把"时间/分支/未提交改动/最近提交"快照进 HANDOFF.md（替换式，不会膨胀）。会话被限额掐死、崩溃、忘写交接，接手者打开 HANDOFF 就能看到最新进度，**丢失窗口从一整个会话缩到一轮**。零常驻零遥测：钩子事件触发跑完即退，卸载一条命令还原。
+**怕猝死丢进度？** ZCode / Claude Code 用户一条命令开启自动快照：`npx codebaton hook install`（Claude Code 用 `--target claude`）——每轮对话结束，钩子把"时间/分支/未提交改动/最近提交"快照进 HANDOFF.md（替换式，不会膨胀；通过 `npx` 安装时自动落盘持久脚本到 `~/.codebaton/snapshot.js`，防缓存清理失效）。会话被限额掐死、崩溃、忘写交接，接手者打开 HANDOFF 就能看到最新进度，**丢失窗口从一整个会话缩到一轮**。零常驻零遥测：钩子事件触发跑完即退，卸载一条命令还原。
 
 **怕文档悄悄过期？** `npx codebaton check` 一秒体检：三件套是否齐全、AGENTS.md 占位符填没填、有没有入 git 基线、文档落后 HEAD 多少个提交（落后 10+ 会标红）——这是实战教出来的功能：一个仓库文档落后 26 个提交没人发现，靠接手工具考古才兜住。
 
@@ -62,7 +62,7 @@ git 收集事实，agent 补充"为什么"——交接稿既有硬数据又有�
 
 ```
 你（手机/地铁上，ZCode 会话里）：把登录改成手机号验证码，做一半要下车了
-ZCode：改完 TtdkLoginController，编译通过，TASKS.md 挂"进行中"，
+ZCode：改完 LoginController，编译通过，TASKS.md 挂"进行中"，
        npx codebaton handoff 起草交接，commit
 ——晚上——
 你：DeepSeek 打开同一仓库

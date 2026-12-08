@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 /**
  * codebaton — 跨 AI 编程工具接力协议
- * 命令：init（生成三件套）/ handoff（自动起草交接）/ board（终端看板）
+ * 命令：init / brief / dig / check / handoff / board / hook
  * 零依赖，Node >= 16
  */
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
+const PKG = require('../package.json');
 const TEMPLATES_DIR = path.join(__dirname, '..', 'templates');
 const FILES = ['AGENTS.md', 'TASKS.md', 'HANDOFF.md'];
 
@@ -24,7 +26,11 @@ const c = {
 
 function git(args, cwd) {
   try {
-    return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trimEnd();
   } catch (e) {
     return null;
   }
@@ -41,8 +47,45 @@ function detectStack(dir) {
   return hints;
 }
 
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+// 统一使用本地时区日期，避免东八区凌晨写出前一天日期
 function today() {
-  return new Date().toISOString().slice(0, 10);
+  const d = new Date();
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function copyToClipboard(text) {
+  const candidates =
+    process.platform === 'darwin'
+      ? [['pbcopy', []]]
+      : process.platform === 'win32'
+        ? [['clip', []]]
+        : [
+            ['wl-copy', []],
+            ['xclip', ['-selection', 'clipboard']],
+            ['xsel', ['--clipboard', '--input']],
+          ];
+  for (const [bin, args] of candidates) {
+    try {
+      execFileSync(bin, args, { input: text, stdio: ['pipe', 'ignore', 'ignore'] });
+      return true;
+    } catch {
+      // 尝试下一个剪贴板工具
+    }
+  }
+  return false;
+}
+
+function parsePorcelainPath(line) {
+  if (!line) return '';
+  let raw = line.replace(/^[ MADRCU?!]{1,2}\s+/, '').trim();
+  const arrow = raw.indexOf(' -> ');
+  if (arrow !== -1) raw = raw.slice(arrow + 4).trim();
+  if (raw.startsWith('"') && raw.endsWith('"')) raw = raw.slice(1, -1);
+  return raw;
 }
 
 // ---------- init ----------
@@ -68,7 +111,7 @@ function cmdInit(targetDir) {
       continue;
     }
     const tpl = fs.readFileSync(path.join(TEMPLATES_DIR, name), 'utf8');
-    fs.writeFileSync(dest, tpl.replace(/\{\{PROJECT_NAME\}\}/g, projectName));
+    fs.writeFileSync(dest, tpl.replace(/\{\{PROJECT_NAME\}\}/g, () => projectName));
     console.log(c.green(`✓ 生成 ${name}`));
     created++;
   }
@@ -140,6 +183,8 @@ const SECTIONS = [
   { key: '✅ 最近完成', label: '✅ 最近完成' },
 ];
 
+const PLACEHOLDER_ITEM_RE = /^[（(]\s*(?:空|当前没有|占位)/;
+
 function cmdBoard(targetDir) {
   targetDir = path.resolve(targetDir || process.cwd());
   const tasksPath = path.join(targetDir, 'TASKS.md');
@@ -147,15 +192,22 @@ function cmdBoard(targetDir) {
     console.error(c.red('✗ 未找到 TASKS.md，先运行 npx codebaton init'));
     process.exit(1);
   }
-  const lines = fs.readFileSync(tasksPath, 'utf8').split('\n');
+  // 剥离模板中的多行 HTML 注释，避免示例格式被误当成真实任务渲染
+  const cleaned = fs.readFileSync(tasksPath, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+  const lines = cleaned.split('\n');
   const buckets = {};
   let current = null;
   for (const line of lines) {
     const sec = SECTIONS.find((s) => line.startsWith('## ') && line.includes(s.key));
     if (sec) { current = sec.key; buckets[current] = []; continue; }
     if (current) {
+      // 跳过缩进子项（如口径/验收/约束）与引用说明，仅展示顶层任务条目
+      if (/^\s+/.test(line)) continue;
       const t = line.trim();
-      if (t && !t.startsWith('>')) buckets[current].push(t.replace(/^- /, ''));
+      if (!t || t.startsWith('>')) continue;
+      const itemText = t.replace(/^[-*]\s+/, '').trim();
+      if (!itemText || PLACEHOLDER_ITEM_RE.test(itemText)) continue;
+      buckets[current].push(itemText);
     }
   }
   console.log(c.bold(`📋 任务看板（${path.basename(targetDir)}）\n`));
@@ -177,13 +229,7 @@ function cmdBrief() {
   const line = '按 AGENTS.md 接手';
   console.log('开工口令（发给任意 agent 工具的第一句话）：\n');
   console.log(c.bold('  ' + line) + '\n');
-  let copied = false;
-  try {
-    const cp = process.platform === 'darwin' ? 'pbcopy' : process.platform === 'win32' ? 'clip' : 'wl-copy';
-    execFileSync(cp, { input: line, stdio: ['pipe', 'ignore', 'ignore'] });
-    copied = true;
-  } catch { /* 无剪贴板工具也不影响 */ }
-  if (copied) console.log(c.dim('（已复制到剪贴板）\n'));
+  if (copyToClipboard(line)) console.log(c.dim('（已复制到剪贴板）\n'));
   console.log('为什么一句话就够：AGENTS.md 里已写明"开工前先读 TASKS.md 和 HANDOFF.md"，');
   console.log('协议住在文件里，口令只负责叫门。');
   console.log(c.dim('全场景通用：正常接手、上一工具猝死、文档过期——接手者读到本文件会按接手规则自行判断。'));
@@ -203,21 +249,17 @@ function cmdDig() {
   const prompt = lines.join('\n');
   console.log('考古口令（长版兜底：上一工具没写交接、或该工具不读 AGENTS.md 时用）：\n');
   console.log(c.bold(prompt) + '\n');
-  let copied = false;
-  try {
-    const cp = process.platform === 'darwin' ? 'pbcopy' : process.platform === 'win32' ? 'clip' : 'wl-copy';
-    execFileSync(cp, { input: prompt, stdio: ['pipe', 'ignore', 'ignore'] });
-    copied = true;
-  } catch { /* 无剪贴板工具也不影响 */ }
-  if (copied) console.log(c.dim('（已复制到剪贴板）\n'));
+  if (copyToClipboard(prompt)) console.log(c.dim('（已复制到剪贴板）\n'));
   console.log('适用场景：会话 token 用完/崩溃，没来得及跑 handoff。');
   console.log('预防胜于考古：每完成一个小步骤就跑验证命令 + commit，把半成品窗口压到分钟级。');
 }
 
 // ---------- check（三件套健康检查）----------
 
-function cmdCheck(targetDir) {
-  targetDir = path.resolve(targetDir || process.cwd());
+function cmdCheck(args) {
+  const strict = args.includes('--strict');
+  const dirArg = args.find((a) => !a.startsWith('-'));
+  const targetDir = path.resolve(dirArg || process.cwd());
   console.log(c.bold(`🩺 三件套健康检查（${path.basename(targetDir)}）\n`));
   let problems = 0;
 
@@ -227,6 +269,7 @@ function cmdCheck(targetDir) {
     console.log(c.red(`✗ 缺少文件：${missing.join('、')}（先跑 npx codebaton init）`));
     problems += missing.length;
     console.log('');
+    if (strict) process.exit(1);
     return;
   }
   console.log(c.green('✓ AGENTS.md / TASKS.md / HANDOFF.md 齐全'));
@@ -246,12 +289,19 @@ function cmdCheck(targetDir) {
     console.log(c.yellow('⚠ 不是 git 仓库：三件套没有基线，接手方无法对账（协议要求 git 作状态层）'));
     problems++;
     console.log('');
+    if (strict) process.exit(1);
     return;
   }
   const porcelain = git(['status', '--porcelain'], targetDir) || '';
-  const untracked = FILES.filter((f) => porcelain.split('\n').some((l) => l.startsWith('??') && l.trim().endsWith(f)));
+  const untrackedSet = new Set(
+    porcelain
+      .split('\n')
+      .filter((l) => l.startsWith('?? '))
+      .map((l) => parsePorcelainPath(l))
+  );
+  const untracked = FILES.filter((f) => untrackedSet.has(f));
   if (untracked.length) {
-    console.log(c.yellow(`⚠ ${untracked.join('、')} 未提交入库——没有基线，agent 改文档将无法 diff 对账（dkkfly-boot 的教训）`));
+    console.log(c.yellow(`⚠ ${untracked.join('、')} 未提交入库——没有基线，agent 改文档将无法 diff 对账`));
     problems++;
   } else {
     console.log(c.green('✓ 三件套已入 git 基线'));
@@ -272,6 +322,7 @@ function cmdCheck(targetDir) {
 
   console.log('');
   console.log(problems ? c.yellow(`发现 ${problems} 类问题，见上。`) : c.green('一切正常。'));
+  if (strict && problems > 0) process.exit(1);
 }
 
 // ---------- snapshot（Stop 钩子自动快照，内部命令）----------
@@ -279,85 +330,202 @@ function cmdCheck(targetDir) {
 const AUTO_START = '<!-- codebaton:auto:start -->';
 const AUTO_END = '<!-- codebaton:auto:end -->';
 
-function cmdSnapshot() {
-  const dir = process.env.ZCODE_PROJECT_DIR || process.cwd();
+function runSnapshot(targetDir) {
+  const dir = path.resolve(
+    targetDir || process.env.ZCODE_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || process.cwd()
+  );
   const handoffPath = path.join(dir, 'HANDOFF.md');
   if (!fs.existsSync(handoffPath) || !fs.existsSync(path.join(dir, 'TASKS.md'))) return; // 无协议仓库，静默退出
   if (git(['rev-parse', '--is-inside-work-tree'], dir) !== 'true') return;
   const branch = git(['rev-parse', '--abbrev-ref', 'HEAD'], dir) || '?';
   const porcelain = git(['status', '--porcelain'], dir) || '';
-  const changed = porcelain ? porcelain.split('\n').filter(Boolean).length : 0;
+  const allChanged = porcelain ? porcelain.split('\n').filter(Boolean) : [];
+  // 排除 HANDOFF.md 自身自动快照，防止每轮结束后工作区永远显示“1 个未提交改动”
+  const codeChanged = allChanged.filter((l) => parsePorcelainPath(l) !== 'HANDOFF.md');
   const last = git(['log', '-1', '--format=%h %s'], dir) || '(无提交)';
   const now = new Date().toLocaleString('zh-CN', { hour12: false });
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const dirtyText = codeChanged.length
+    ? `${codeChanged.length} 个文件（接手请先 git diff 核对）`
+    : '0 个代码文件（工作区干净）';
   const block = [
     AUTO_START,
     '## ⏱️ 自动快照（codebaton 钩子维护，勿手改）',
     '',
     `- 时间：${now}`,
     `- 分支：\`${branch}\``,
-    `- 未提交改动：${changed} 个文件${changed ? '（接手请先 git diff 核对）' : '，工作区干净'}`,
+    `- 未提交改动：${dirtyText}`,
     `- 最近提交：${last}`,
     AUTO_END,
   ].join('\n');
   let s = fs.readFileSync(handoffPath, 'utf8');
   const re = new RegExp(esc(AUTO_START) + '[\\s\\S]*?' + esc(AUTO_END));
-  if (re.test(s)) s = s.replace(re, block);
+  // 必须使用函数式替换，防止 commit message 含 $& / $' 等被当成替换模板
+  if (re.test(s)) s = s.replace(re, () => block);
   else s = s.trimEnd() + '\n\n' + block + '\n';
   fs.writeFileSync(handoffPath, s);
   process.stdout.write(''); // 静默：钩子输出走严格 JSON 校验，空输出最安全
 }
 
-// ---------- hook install / uninstall（ZCode Stop 钩子自动快照）----------
+// ---------- hook install / uninstall（ZCode / Claude Code Stop 钩子自动快照）----------
 
 const HOOK_MARKER = 'codebaton 快照';
 
-function hookConfigPath() {
-  return process.env.CODEBATON_CONFIG || path.join(process.env.HOME || require('os').homedir(), '.zcode', 'cli', 'config.json');
+function resolveStableSnapshotScript() {
+  const currentCli = path.resolve(__dirname, 'cli.js');
+  // 若通过 npx 临时缓存安装，生成持久化轻量快照脚本到 ~/.codebaton/snapshot.js，防止缓存清理后钩子失效
+  const isEphemeral = /[\\/]_npx[\\/]/.test(currentCli) || currentCli.startsWith(os.tmpdir());
+  if (!isEphemeral) {
+    return { scriptPath: currentCli, args: [currentCli, 'snapshot'], persisted: false };
+  }
+  const stableDir = path.join(process.env.HOME || os.homedir(), '.codebaton');
+  const stableFile = path.join(stableDir, 'snapshot.js');
+  fs.mkdirSync(stableDir, { recursive: true });
+  const standalone = `#!/usr/bin/env node
+// codebaton 持久化自动快照脚本（由 codebaton hook install 自动生成，零依赖）
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const AUTO_START = ${JSON.stringify(AUTO_START)};
+const AUTO_END = ${JSON.stringify(AUTO_END)};
+function git(a, cwd) {
+  try { return execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trimEnd(); }
+  catch { return null; }
+}
+function pPath(l) {
+  if (!l) return '';
+  let r = l.replace(/^[ MADRCU?!]{1,2}\\s+/, '').trim();
+  const i = r.indexOf(' -> ');
+  if (i !== -1) r = r.slice(i + 4).trim();
+  return r.startsWith('"') && r.endsWith('"') ? r.slice(1, -1) : r;
+}
+const dir = path.resolve(process.env.ZCODE_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || process.cwd());
+const hp = path.join(dir, 'HANDOFF.md');
+if (!fs.existsSync(hp) || !fs.existsSync(path.join(dir, 'TASKS.md'))) process.exit(0);
+if (git(['rev-parse', '--is-inside-work-tree'], dir) !== 'true') process.exit(0);
+const branch = git(['rev-parse', '--abbrev-ref', 'HEAD'], dir) || '?';
+const porcelain = git(['status', '--porcelain'], dir) || '';
+const codeChanged = porcelain ? porcelain.split('\\n').filter(Boolean).filter((l) => pPath(l) !== 'HANDOFF.md') : [];
+const last = git(['log', '-1', '--format=%h %s'], dir) || '(无提交)';
+const now = new Date().toLocaleString('zh-CN', { hour12: false });
+const dirtyText = codeChanged.length ? codeChanged.length + ' 个文件（接手请先 git diff 核对）' : '0 个代码文件（工作区干净）';
+const block = [AUTO_START, '## ⏱️ 自动快照（codebaton 钩子维护，勿手改）', '', '- 时间：' + now, '- 分支：\`' + branch + '\`', '- 未提交改动：' + dirtyText, '- 最近提交：' + last, AUTO_END].join('\\n');
+const esc = (x) => x.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+let s = fs.readFileSync(hp, 'utf8');
+const re = new RegExp(esc(AUTO_START) + '[\\\\s\\\\S]*?' + esc(AUTO_END));
+s = re.test(s) ? s.replace(re, () => block) : s.trimEnd() + '\\n\\n' + block + '\\n';
+fs.writeFileSync(hp, s);
+`;
+  fs.writeFileSync(stableFile, standalone, { mode: 0o755 });
+  return { scriptPath: stableFile, args: [stableFile], persisted: true };
 }
 
-function cmdHookInstall() {
-  const cfgPath = hookConfigPath();
+function parseHookTarget(args) {
+  const idx = args.indexOf('--target');
+  const raw = idx !== -1 ? (args[idx + 1] || '') : '';
+  const target = (raw || 'zcode').toLowerCase();
+  if (target !== 'zcode' && target !== 'claude') {
+    console.error(c.red(`✗ 不支持的 --target：${raw}（目前支持 zcode / claude）`));
+    process.exit(1);
+  }
+  return target;
+}
+
+function hookConfigPath(target) {
+  if (process.env.CODEBATON_CONFIG) return process.env.CODEBATON_CONFIG;
+  const home = process.env.HOME || os.homedir();
+  if (target === 'claude') return path.join(home, '.claude', 'settings.json');
+  return path.join(home, '.zcode', 'cli', 'config.json');
+}
+
+const CLAUDE_HOOK_TAG = '# codebaton-snapshot';
+
+function isClaudeBatonHook(h) {
+  if (!h || typeof h.command !== 'string') return false;
+  return h.command.includes(CLAUDE_HOOK_TAG) || h.command.includes('codebaton');
+}
+
+function cmdHookInstall(args) {
+  const target = parseHookTarget(args);
+  const cfgPath = hookConfigPath(target);
   let cfg = {};
   if (fs.existsSync(cfgPath)) {
     try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); }
     catch (e) { console.error(c.red(`✗ ${cfgPath} 不是合法 JSON，拒绝修改（请手工检查）`)); process.exit(1); }
   }
-  if (!cfg.hooks || typeof cfg.hooks !== 'object') cfg.hooks = {};
-  cfg.hooks.enabled = true; // 配置钩子默认禁用，必须显式开启
-  if (!cfg.hooks.events || typeof cfg.hooks.events !== 'object') cfg.hooks.events = {};
-  if (!Array.isArray(cfg.hooks.events.Stop)) cfg.hooks.events.Stop = [];
-  // 幂等：先移除旧的 codebaton 条目
-  cfg.hooks.events.Stop = cfg.hooks.events.Stop.filter((grp) => {
-    const rest = (grp.hooks || []).filter((h) => h.statusMessage !== HOOK_MARKER);
-    if (!rest.length) return false;
-    grp.hooks = rest;
-    return true;
-  });
-  cfg.hooks.events.Stop.push({
-    hooks: [{
-      type: 'process',
-      command: process.execPath,
-      args: [path.resolve(__dirname, 'cli.js'), 'snapshot'],
-      timeoutMs: 15000,
-      statusMessage: HOOK_MARKER,
-    }],
-  });
-  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-  console.log(c.green('✓ Stop 钩子已安装：每轮对话结束，自动在 HANDOFF.md 更新进度快照'));
+
+  const snap = resolveStableSnapshotScript();
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+
+  if (target === 'claude') {
+    if (!cfg.hooks || typeof cfg.hooks !== 'object') cfg.hooks = {};
+    if (!Array.isArray(cfg.hooks.Stop)) cfg.hooks.Stop = [];
+    const cmdStr = `${JSON.stringify(process.execPath)} ${snap.args.map((a) => JSON.stringify(a)).join(' ')} ${CLAUDE_HOOK_TAG}`;
+    cfg.hooks.Stop = cfg.hooks.Stop.filter((grp) => {
+      const rest = (grp.hooks || []).filter((h) => !isClaudeBatonHook(h));
+      if (!rest.length) return false;
+      grp.hooks = rest;
+      return true;
+    });
+    cfg.hooks.Stop.push({
+      matcher: '',
+      hooks: [{ type: 'command', command: cmdStr, timeout: 15 }],
+    });
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    console.log(c.green('✓ Claude Code Stop 钩子已安装：每轮对话结束，自动在 HANDOFF.md 更新进度快照'));
+  } else {
+    if (!cfg.hooks || typeof cfg.hooks !== 'object') cfg.hooks = {};
+    cfg.hooks.enabled = true; // 配置钩子默认禁用，必须显式开启
+    if (!cfg.hooks.events || typeof cfg.hooks.events !== 'object') cfg.hooks.events = {};
+    if (!Array.isArray(cfg.hooks.events.Stop)) cfg.hooks.events.Stop = [];
+    // 幂等：先移除旧的 codebaton 条目
+    cfg.hooks.events.Stop = cfg.hooks.events.Stop.filter((grp) => {
+      const rest = (grp.hooks || []).filter((h) => h.statusMessage !== HOOK_MARKER);
+      if (!rest.length) return false;
+      grp.hooks = rest;
+      return true;
+    });
+    cfg.hooks.events.Stop.push({
+      hooks: [{
+        type: 'process',
+        command: process.execPath,
+        args: snap.args,
+        timeoutMs: 15000,
+        statusMessage: HOOK_MARKER,
+      }],
+    });
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    console.log(c.green('✓ ZCode Stop 钩子已安装：每轮对话结束，自动在 HANDOFF.md 更新进度快照'));
+  }
+
   console.log(c.dim('  配置文件：' + cfgPath));
-  console.log(c.dim('  新开的 ZCode 会话生效；目录无三件套时自动跳过；`codebaton hook uninstall` 一键移除'));
+  if (snap.persisted) console.log(c.dim('  持久脚本：' + snap.scriptPath + '（防 npx 缓存清理失效）'));
+  console.log(c.dim(`  新开会话生效；目录无三件套时自动跳过；\`codebaton hook uninstall${target === 'claude' ? ' --target claude' : ''}\` 一键移除`));
   console.log(c.dim('  效果：会话猝死（限额/崩溃）最多丢一轮，接手者读 HANDOFF 即见最新进度'));
 }
 
-function cmdHookUninstall() {
-  const cfgPath = hookConfigPath();
+function cmdHookUninstall(args) {
+  const target = parseHookTarget(args);
+  const cfgPath = hookConfigPath(target);
   if (!fs.existsSync(cfgPath)) { console.log(c.dim('未找到 hook 配置，无需移除')); return; }
   let cfg;
   try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); }
   catch (e) { console.error(c.red('✗ 配置不是合法 JSON，拒绝修改')); process.exit(1); }
   let removed = false;
-  if (cfg.hooks && cfg.hooks.events && Array.isArray(cfg.hooks.events.Stop)) {
+  if (target === 'claude') {
+    if (cfg.hooks && Array.isArray(cfg.hooks.Stop)) {
+      const before = JSON.stringify(cfg.hooks.Stop);
+      cfg.hooks.Stop = cfg.hooks.Stop.filter((grp) => {
+        const rest = (grp.hooks || []).filter((h) => !isClaudeBatonHook(h));
+        if (!rest.length) return false;
+        grp.hooks = rest;
+        return true;
+      });
+      removed = JSON.stringify(cfg.hooks.Stop) !== before;
+      if (!cfg.hooks.Stop.length) delete cfg.hooks.Stop;
+    }
+  } else if (cfg.hooks && cfg.hooks.events && Array.isArray(cfg.hooks.events.Stop)) {
     const before = JSON.stringify(cfg.hooks.events.Stop);
     cfg.hooks.events.Stop = cfg.hooks.events.Stop.filter((grp) => {
       const rest = (grp.hooks || []).filter((h) => h.statusMessage !== HOOK_MARKER);
@@ -369,23 +537,24 @@ function cmdHookUninstall() {
     if (!cfg.hooks.events.Stop.length) delete cfg.hooks.events.Stop;
   }
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-  console.log(removed ? c.green('✓ codebaton Stop 钩子已移除（其他钩子不受影响）') : c.dim('未发现 codebaton 钩子'));
+  console.log(removed ? c.green(`✓ codebaton Stop 钩子（${target}）已移除（其他钩子不受影响）`) : c.dim('未发现 codebaton 钩子'));
 }
 
 // ---------- 入口 ----------
 
 const HELP = `
-${c.bold('codebaton')} — 跨 AI 编程工具接力协议（ZCode / DeepSeek / Kimi / MiniMax / Claude Code …）
+${c.bold('codebaton')} v${PKG.version} — 跨 AI 编程工具接力协议（ZCode / DeepSeek / Kimi / MiniMax / Claude Code …）
 
 用法：
-  npx codebaton init [目录]     生成三件套（AGENTS.md / TASKS.md / HANDOFF.md，已存在的不覆盖）
-  npx codebaton brief           开工口令：一句话让任意工具接手（自动复制到剪贴板）
-  npx codebaton dig             考古口令：上一工具猝死没写交接时，让接手者先定位半成品再动手
-  npx codebaton check [目录]    三件套健康检查：齐全性/占位符/git 基线/文档是否落后提交
-  npx codebaton handoff [目录]  用 git 事实自动起草交接，交给当前 agent 合并进 HANDOFF.md
-  npx codebaton board [目录]    终端渲染 TASKS.md 任务看板
-  npx codebaton hook install    安装 ZCode Stop 钩子：每轮对话结束自动快照进 HANDOFF.md（猝死最多丢一轮）
-  npx codebaton hook uninstall  移除该钩子
+  npx codebaton init [目录]                    生成三件套（AGENTS.md / TASKS.md / HANDOFF.md，已存在的不覆盖）
+  npx codebaton brief                          开工口令：一句话让任意工具接手（自动复制到剪贴板）
+  npx codebaton dig                            考古口令：上一工具猝死没写交接时，让接手者先定位半成品再动手
+  npx codebaton check [目录] [--strict]        三件套健康检查（--strict 发现问题返回退出码 1，适合 CI/钩子）
+  npx codebaton handoff [目录]                 用 git 事实自动起草交接，交给当前 agent 合并进 HANDOFF.md
+  npx codebaton board [目录]                   终端渲染 TASKS.md 任务看板
+  npx codebaton hook install [--target zcode|claude]    安装 Stop 钩子：每轮对话结束自动快照进 HANDOFF.md
+  npx codebaton hook uninstall [--target zcode|claude]  移除该钩子
+  npx codebaton --version                      查看版本号
 
 理念：会话不能跨工具迁移，文件可以。谁收尾，谁写交接。
 `;
@@ -395,15 +564,18 @@ switch (cmd) {
   case 'init': cmdInit(rest[0]); break;
   case 'brief': cmdBrief(); break;
   case 'dig': cmdDig(); break;
-  case 'check': cmdCheck(rest[0]); break;
+  case 'check': cmdCheck(rest); break;
   case 'handoff': cmdHandoff(rest[0]); break;
-  case 'snapshot': cmdSnapshot(); break;
+  case 'snapshot': runSnapshot(rest[0]); break;
   case 'hook':
-    if (rest[0] === 'install') cmdHookInstall();
-    else if (rest[0] === 'uninstall') cmdHookUninstall();
-    else { console.error(c.red('用法：codebaton hook install|uninstall')); process.exit(1); }
+    if (rest[0] === 'install') cmdHookInstall(rest.slice(1));
+    else if (rest[0] === 'uninstall') cmdHookUninstall(rest.slice(1));
+    else { console.error(c.red('用法：codebaton hook install|uninstall [--target zcode|claude]')); process.exit(1); }
     break;
   case 'board': cmdBoard(rest[0]); break;
+  case '-v':
+  case '--version':
+    console.log(`codebaton v${PKG.version}`); break;
   case undefined:
   case '-h':
   case '--help':
