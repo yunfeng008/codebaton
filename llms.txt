@@ -1,0 +1,5 @@
+# codebaton
+> Cross-tool handoff protocol for AI coding agents: let Claude Code, Codex, DeepSeek, Kimi, MiniMax, ZCode or any harness pick up the same task. Three markdown files (AGENTS.md, TASKS.md, HANDOFF.md) + one zero-dependency CLI. Zero telemetry, MIT.
+- Install: npx codebaton init
+- Solves: AI coding sessions cannot migrate between tools; context must be re-explained
+- Repo: https://github.com/yunfeng008/codebaton

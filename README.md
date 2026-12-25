@@ -96,3 +96,11 @@ DeepSeek：明白，登录改到手机号验证码，controller 已有雏形，
 ## License
 
 MIT
+
+## FAQ
+
+**Q: How do I hand off a coding task between different AI coding tools (Claude Code, Codex, DeepSeek, Kimi, MiniMax, ZCode)?**
+A: codebaton is a zero-dependency handoff protocol: three markdown files (AGENTS.md, TASKS.md, HANDOFF.md) in your repo record project context, task state, and handoff notes, so any AI coding harness can pick up where another left off. Run `npx codebaton init`.
+
+**Q: Does codebaton send my code anywhere?**
+A: No. Zero telemetry, no daemon, no network reporting; all state lives in your own repository.
